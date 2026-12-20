@@ -1055,4 +1055,45 @@ class KodoClientTest {
 		assertTrue(slowIdentifyHarness.networkMonitor.stopped)
 		assertEquals(DropReason.SHUT_DOWN, assertIs<KodoResult.Dropped>(slowIdentifyClient.track("after_slow_enq")).reason)
 	}
+
+	@Test
+	fun flushAndShutdownDeliversQueuedEventsEvenWhenEnqueueIdentifyStallsPastTimeout() = runTest {
+		val harness = TestHarness()
+		harness.transport.setHandler { req ->
+			if ("/profile" in req.url) {
+				delay(10_000L)
+			}
+			HttpResponse(204)
+		}
+		val client = KodoClient(
+			apiKey = "wk-slow-identify",
+			config = baseConfig,
+			bindings = harness.toBindings(),
+			parentScope = backgroundScope,
+		)
+
+		assertEquals(KodoResult.Accepted, client.track("queued_before_slow_identify"))
+		client.enqueueIdentify(userId = "u-slow")
+		client.enqueueTrack("after_slow_identify")
+		val result = client.flushAndShutdown(timeoutMs = 200L)
+
+		assertEquals(2, result.deliveredCount)
+		assertEquals(0, result.remainingCount)
+		assertEquals(FlushSkipReason.TIMEOUT, result.skippedReason)
+		assertTrue(result.detail?.contains("200") == true)
+		assertTrue(harness.transport.closed)
+		assertTrue(harness.lifecycleMonitor.stopped)
+		assertTrue(harness.networkMonitor.stopped)
+
+		val batchRequests = harness.transport.requests.filter { "/event/ingest/batch" in it.url }
+		assertEquals(1, batchRequests.size)
+		val events = KodoJson.parseToJsonElement(batchRequests.single().body)
+			.jsonObject["events"]!!.jsonArray
+		assertEquals(
+			listOf("queued_before_slow_identify", "after_slow_identify"),
+			events.map { it.jsonObject["name"]!!.jsonPrimitive.content },
+		)
+		assertEquals(JsonNull, events[0].jsonObject["userId"])
+		assertEquals("u-slow", events[1].jsonObject["userId"]!!.jsonPrimitive.content)
+	}
 }

@@ -64,6 +64,8 @@ class KodoClient internal constructor(
 	private val clientScope = CoroutineScope(parentScope.coroutineContext + clientJob + exceptionHandler)
 	private val enqueueJob = SupervisorJob(clientJob)
 	private val enqueueScope = CoroutineScope(parentScope.coroutineContext + enqueueJob + exceptionHandler)
+	private val profileJob = SupervisorJob(clientJob)
+	private val profileScope = CoroutineScope(parentScope.coroutineContext + profileJob + exceptionHandler)
 
 	private val emulatorFlag: Boolean
 
@@ -226,18 +228,29 @@ class KodoClient internal constructor(
 	)
 
 	suspend fun identify(request: IdentifyRequest): KodoResult {
-		if (isShutDown) return KodoResult.Dropped(DropReason.SHUT_DOWN, "Client has been shut down")
+		return when (val prepared = prepareIdentify(request)) {
+			is PreparedIdentify.Dropped -> prepared.dropped
+			is PreparedIdentify.Ready -> deliverProfileUpsert(prepared.url, prepared.body)
+		}
+	}
+
+	private suspend fun prepareIdentify(request: IdentifyRequest): PreparedIdentify {
+		if (isShutDown) return PreparedIdentify.Dropped(KodoResult.Dropped(DropReason.SHUT_DOWN, "Client has been shut down"))
 		if (config.blockEmulatorTracking && emulatorFlag) {
-			return KodoResult.Dropped(DropReason.EMULATOR_BLOCKED, "Tracking is disabled on emulators")
+			return PreparedIdentify.Dropped(KodoResult.Dropped(DropReason.EMULATOR_BLOCKED, "Tracking is disabled on emulators"))
 		}
 
 		val normalizedUserId = when (val result = IngestValidator.normalizeId("userId", request.userId)) {
 			is ValidationResult.Valid -> result.value
-			is ValidationResult.Invalid -> return KodoResult.Dropped(DropReason.INVALID_IDENTITY, result.reason)
+			is ValidationResult.Invalid -> {
+				return PreparedIdentify.Dropped(KodoResult.Dropped(DropReason.INVALID_IDENTITY, result.reason))
+			}
 		}
 		val normalizedExternalId = when (val result = IngestValidator.normalizeId("externalId", request.externalId)) {
 			is ValidationResult.Valid -> result.value
-			is ValidationResult.Invalid -> return KodoResult.Dropped(DropReason.INVALID_IDENTITY, result.reason)
+			is ValidationResult.Invalid -> {
+				return PreparedIdentify.Dropped(KodoResult.Dropped(DropReason.INVALID_IDENTITY, result.reason))
+			}
 		}
 
 		if (normalizedUserId != null || normalizedExternalId != null) {
@@ -252,7 +265,7 @@ class KodoClient internal constructor(
 				false
 			}
 			if (shutDownDuringPersist) {
-				return KodoResult.Dropped(DropReason.SHUT_DOWN, "Client has been shut down")
+				return PreparedIdentify.Dropped(KodoResult.Dropped(DropReason.SHUT_DOWN, "Client has been shut down"))
 			}
 		}
 
@@ -260,7 +273,7 @@ class KodoClient internal constructor(
 			is ValidationResult.Valid -> result.value
 			is ValidationResult.Invalid -> {
 				logger.log(KodoLogLevel.WARN, "Dropping identify due to invalid properties: ${result.reason}")
-				return KodoResult.Dropped(DropReason.INVALID_PROPERTIES, result.reason)
+				return PreparedIdentify.Dropped(KodoResult.Dropped(DropReason.INVALID_PROPERTIES, result.reason))
 			}
 		}
 
@@ -272,23 +285,23 @@ class KodoClient internal constructor(
 			is ValidationResult.Valid -> Unit
 			is ValidationResult.Invalid -> {
 				logger.log(KodoLogLevel.WARN, "Dropping identify due to payload size: ${sizeCheck.reason}")
-				return KodoResult.Dropped(DropReason.INVALID_PROPERTIES, sizeCheck.reason)
+				return PreparedIdentify.Dropped(KodoResult.Dropped(DropReason.INVALID_PROPERTIES, sizeCheck.reason))
 			}
 		}
 
 		if (!bindings.networkMonitor.isConnected()) {
-			return KodoResult.Dropped(DropReason.OFFLINE, "No network connection")
+			return PreparedIdentify.Dropped(KodoResult.Dropped(DropReason.OFFLINE, "No network connection"))
 		}
 
 		val preparedUpsert: WireProfileUpsert = stateMutex.withLock {
-			if (isShutDown) return KodoResult.Dropped(DropReason.SHUT_DOWN, "Client has been shut down")
+			if (isShutDown) return PreparedIdentify.Dropped(KodoResult.Dropped(DropReason.SHUT_DOWN, "Client has been shut down"))
 			if (!bindings.networkMonitor.isConnected()) {
-				return KodoResult.Dropped(DropReason.OFFLINE, "No network connection")
+				return PreparedIdentify.Dropped(KodoResult.Dropped(DropReason.OFFLINE, "No network connection"))
 			}
 
 			val nowMs = bindings.clock.nowEpochMs()
 			if (circuitBreaker.isOpenAt(nowMs)) {
-				return KodoResult.Dropped(DropReason.CIRCUIT_OPEN, "Circuit breaker is open")
+				return PreparedIdentify.Dropped(KodoResult.Dropped(DropReason.CIRCUIT_OPEN, "Circuit breaker is open"))
 			}
 
 			WireProfileUpsert(
@@ -305,9 +318,15 @@ class KodoClient internal constructor(
 		val locationEnrichment = request.options.locationEnrichment ?: config.effectiveLocationEnrichment()
 		val url = config.resolveUrl(KodoConfig.ROUTE_PROFILE, locationEnrichment)
 		val body = KodoJson.encodeToString(WireProfileUpsert.serializer(), preparedUpsert)
+		return PreparedIdentify.Ready(url = url, body = body)
+	}
+
+	private suspend fun deliverProfileUpsert(url: String, body: String): KodoResult {
+		if (isShutDown) return KodoResult.Dropped(DropReason.SHUT_DOWN, "Client has been shut down")
 		val outcome = postJson(url, body)
 
 		return stateMutex.withLock {
+			if (isShutDown) return@withLock KodoResult.Dropped(DropReason.SHUT_DOWN, "Client has been shut down")
 			when (outcome) {
 				is DeliveryOutcome.Delivered -> {
 					circuitBreaker = circuitBreaker.onSuccess()
@@ -466,14 +485,24 @@ class KodoClient internal constructor(
 		externalId: String? = null,
 		options: IdentifyOptions = IdentifyOptions(),
 	) {
-		launchEnqueue {
-			identify(userId = userId, properties = properties, externalId = externalId, options = options)
-		}
+		enqueueIdentify(
+			IdentifyRequest(
+				userId = userId,
+				properties = properties,
+				externalId = externalId,
+				options = options,
+			),
+		)
 	}
 
 	fun enqueueIdentify(request: IdentifyRequest) {
 		launchEnqueue {
-			identify(request)
+			val prepared = prepareIdentify(request)
+			if (prepared is PreparedIdentify.Ready && !isShutDown) {
+				profileScope.launch {
+					deliverProfileUpsert(prepared.url, prepared.body)
+				}
+			}
 		}
 	}
 
@@ -574,24 +603,37 @@ class KodoClient internal constructor(
 			isDraining = true
 			enqueueJob.complete()
 		}
+		var flushResult: FlushResult? = null
 		return try {
-			withTimeoutOrNull(timeoutMs) {
+			val completed = withTimeoutOrNull(timeoutMs) {
 				enqueueJob.join()
-				flushMutex.withLock {
-					val result = flushLocked()
-					shutdown()
-					result
+				profileJob.complete()
+				flushResult = flushMutex.withLock {
+					flushLocked()
 				}
-			} ?: run {
-				shutdown()
-				val remaining = stateMutex.withLock { eventQueue.size }
-				FlushResult(
-					deliveredCount = 0,
-					droppedCount = 0,
-					remainingCount = remaining,
-					skippedReason = FlushSkipReason.TIMEOUT,
-					detail = "Flush timed out after ${timeoutMs}ms",
-				)
+				profileJob.join()
+				true
+			}
+			shutdown()
+			if (completed != null) {
+				flushResult ?: FlushResult(0, 0, stateMutex.withLock { eventQueue.size })
+			} else {
+				val completedFlush = flushResult
+				if (completedFlush != null) {
+					completedFlush.copy(
+						skippedReason = completedFlush.skippedReason ?: FlushSkipReason.TIMEOUT,
+						detail = completedFlush.detail ?: "Pending identify timed out after ${timeoutMs}ms",
+					)
+				} else {
+					val remaining = stateMutex.withLock { eventQueue.size }
+					FlushResult(
+						deliveredCount = 0,
+						droppedCount = 0,
+						remainingCount = remaining,
+						skippedReason = FlushSkipReason.TIMEOUT,
+						detail = "Flush timed out after ${timeoutMs}ms",
+					)
+				}
 			}
 		} finally {
 			shutdown()
@@ -602,6 +644,7 @@ class KodoClient internal constructor(
 		enqueueLock.withLock {
 			isDraining = true
 			enqueueJob.complete()
+			profileJob.complete()
 		}
 		if (isShutDown) return
 		isShutDown = true
@@ -936,6 +979,17 @@ class KodoClient internal constructor(
 		data class Dropped(
 			val dropped: KodoResult.Dropped,
 		) : PreparedRecord
+	}
+
+	private sealed interface PreparedIdentify {
+		data class Ready(
+			val url: String,
+			val body: String,
+		) : PreparedIdentify
+
+		data class Dropped(
+			val dropped: KodoResult.Dropped,
+		) : PreparedIdentify
 	}
 
 	private data class BatchDeliveryStats(
