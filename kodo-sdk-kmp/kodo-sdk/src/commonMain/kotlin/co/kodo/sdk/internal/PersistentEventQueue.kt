@@ -70,12 +70,6 @@ internal class PersistentEventQueue(
 		persistEncoded(encoded)
 	}
 
-	fun clear() {
-		entries.clear()
-		runCatching { storage.remove(KEY_EVENT_QUEUE) }
-			.onFailure { logger.log(KodoLogLevel.WARN, "Failed to clear persisted event queue", it) }
-	}
-
 	private fun loadPersistedEntries() {
 		val raw = runCatching { storage.getString(KEY_EVENT_QUEUE) }
 			.onFailure { logger.log(KodoLogLevel.WARN, "Failed to read persisted event queue", it) }

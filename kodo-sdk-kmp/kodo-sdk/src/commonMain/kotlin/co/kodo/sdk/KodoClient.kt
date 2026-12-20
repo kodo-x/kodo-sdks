@@ -13,6 +13,7 @@ import co.kodo.sdk.internal.PlatformBindings
 import co.kodo.sdk.internal.PropertySanitizer
 import co.kodo.sdk.internal.QueuedEntry
 import co.kodo.sdk.internal.QueuedEventRecord
+import co.kodo.sdk.internal.ScopedKodoStorage
 import co.kodo.sdk.internal.ScreenSnapshot
 import co.kodo.sdk.internal.ScreenTracker
 import co.kodo.sdk.internal.SessionState
@@ -22,6 +23,7 @@ import co.kodo.sdk.internal.WireIngestEvent
 import co.kodo.sdk.internal.WireIngestEventBatch
 import co.kodo.sdk.internal.WireProfileUpsert
 import co.kodo.sdk.internal.createPlatformBindings
+import co.kodo.sdk.internal.storageScopePrefix
 import co.kodo.sdk.internal.toWire
 import co.kodo.sdk.internal.withLock
 import kotlinx.coroutines.CancellationException
@@ -35,6 +37,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.concurrent.Volatile
 
 class KodoClient internal constructor(
@@ -80,15 +83,19 @@ class KodoClient internal constructor(
 			"apiKey must not contain whitespace or control characters"
 		}
 
+		val scopedStorage = ScopedKodoStorage(
+			delegate = bindings.storage,
+			scopePrefix = storageScopePrefix(normalizedApiKey, config.resolvedEndpoint()),
+		)
 		identityStore = IdentityStore(
-			storage = bindings.storage,
+			storage = scopedStorage,
 			uuidGenerator = bindings.uuidGenerator,
 			disableUserIdStorage = config.disableUserIdStorage,
 			anonymousIdOverride = config.anonymousIdOverride?.trim(),
 			logger = logger,
 		)
 		eventQueue = PersistentEventQueue(
-			storage = bindings.storage,
+			storage = scopedStorage,
 			maxQueueSize = config.maxQueueSize,
 			logger = logger,
 		)
@@ -227,6 +234,22 @@ class KodoClient internal constructor(
 			is ValidationResult.Invalid -> return KodoResult.Dropped(DropReason.INVALID_IDENTITY, result.reason)
 		}
 
+		if (normalizedUserId != null || normalizedExternalId != null) {
+			val shutDownDuringPersist = stateMutex.withLock {
+				if (isShutDown) return@withLock true
+				if (normalizedUserId != null) {
+					identityStore.updateUserId(normalizedUserId)
+				}
+				if (normalizedExternalId != null) {
+					identityStore.updateExternalId(normalizedExternalId)
+				}
+				false
+			}
+			if (shutDownDuringPersist) {
+				return KodoResult.Dropped(DropReason.SHUT_DOWN, "Client has been shut down")
+			}
+		}
+
 		val sanitizedProps = when (val result = PropertySanitizer.sanitize(request.properties)) {
 			is ValidationResult.Valid -> result.value
 			is ValidationResult.Invalid -> {
@@ -260,13 +283,6 @@ class KodoClient internal constructor(
 			val nowMs = bindings.clock.nowEpochMs()
 			if (circuitBreaker.isOpenAt(nowMs)) {
 				return KodoResult.Dropped(DropReason.CIRCUIT_OPEN, "Circuit breaker is open")
-			}
-
-			if (normalizedUserId != null) {
-				identityStore.updateUserId(normalizedUserId)
-			}
-			if (normalizedExternalId != null) {
-				identityStore.updateExternalId(normalizedExternalId)
 			}
 
 			WireProfileUpsert(
@@ -410,7 +426,6 @@ class KodoClient internal constructor(
 			stateMutex.withLock {
 				if (isShutDown) return@withLock
 				identityStore.reset()
-				eventQueue.clear()
 				sessionLock.withLock {
 					sessionState = sessionState.reset(
 						nowMs = bindings.clock.nowEpochMs(),
@@ -539,6 +554,32 @@ class KodoClient internal constructor(
 	fun getDeviceData(): Map<String, Any?> = PropertySanitizer.toPlainMap(bindings.deviceInfoProvider.deviceData())
 
 	fun isEmulator(): Boolean = emulatorFlag
+
+	suspend fun flushAndShutdown(
+		timeoutMs: Long = DEFAULT_SHUTDOWN_FLUSH_TIMEOUT_MS,
+	): FlushResult {
+		require(timeoutMs > 0L) { "timeoutMs must be > 0" }
+		if (isShutDown) {
+			val remaining = stateMutex.withLock { eventQueue.size }
+			return FlushResult(0, 0, remaining, skippedReason = FlushSkipReason.SHUT_DOWN)
+		}
+		return try {
+			withTimeoutOrNull(timeoutMs) {
+				flush()
+			} ?: run {
+				val remaining = stateMutex.withLock { eventQueue.size }
+				FlushResult(
+					deliveredCount = 0,
+					droppedCount = 0,
+					remainingCount = remaining,
+					skippedReason = FlushSkipReason.TIMEOUT,
+					detail = "Flush timed out after ${timeoutMs}ms",
+				)
+			}
+		} finally {
+			shutdown()
+		}
+	}
 
 	fun shutdown() {
 		if (isShutDown) return
@@ -880,6 +921,7 @@ class KodoClient internal constructor(
 		const val EVENT_SCREEN_VIEW = "screen_view"
 		const val EVENT_APP_OPEN = "app_open"
 		const val EVENT_APP_BACKGROUND = "app_background"
+		const val DEFAULT_SHUTDOWN_FLUSH_TIMEOUT_MS = 5_000L
 
 		fun create(
 			apiKey: String,

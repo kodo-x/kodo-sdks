@@ -84,6 +84,7 @@ enum class FlushSkipReason {
 	OFFLINE,
 	CIRCUIT_OPEN,
 	DELIVERY_FAILED,
+	TIMEOUT,
 }
 
 data class FlushResult(

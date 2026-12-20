@@ -45,6 +45,18 @@ object Kodo {
 
 	fun clientOrNull(): KodoClient? = activeClient
 
+	suspend fun flushAndShutdown(
+		timeoutMs: Long = KodoClient.DEFAULT_SHUTDOWN_FLUSH_TIMEOUT_MS,
+	): FlushResult {
+		require(timeoutMs > 0L) { "timeoutMs must be > 0" }
+		val previous = lifecycleLock.withLock {
+			val current = activeClient
+			activeClient = null
+			current
+		} ?: return FlushResult(0, 0, 0, skippedReason = FlushSkipReason.NOT_INITIALIZED)
+		return previous.flushAndShutdown(timeoutMs)
+	}
+
 	fun shutdown() {
 		lifecycleLock.withLock {
 			val previous = activeClient

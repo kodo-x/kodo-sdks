@@ -5,9 +5,12 @@ import co.kodo.sdk.internal.IdentityStore
 import co.kodo.sdk.internal.IngestValidator
 import co.kodo.sdk.internal.KodoJson
 import co.kodo.sdk.internal.PersistentEventQueue
+import co.kodo.sdk.internal.ScopedKodoStorage
+import co.kodo.sdk.internal.storageScopePrefix
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -176,9 +179,11 @@ class KodoClientTest {
 	@Test
 	fun recoversGracefullyFromCorruptPersistedQueueJson() = runTest {
 		val storage = FakeStorage()
-		storage.putString(PersistentEventQueue.KEY_EVENT_QUEUE, "{not valid json!!!")
+		val scoped = ScopedKodoStorage(storage, storageScopePrefix("wk-1", baseConfig.resolvedEndpoint()))
+		scoped.putString(PersistentEventQueue.KEY_EVENT_QUEUE, "{not valid json!!!")
 		val harness = TestHarness(storage = storage)
 		val client = KodoClient("wk-1", baseConfig, harness.toBindings(), backgroundScope)
+		assertNull(scoped.getString(PersistentEventQueue.KEY_EVENT_QUEUE))
 		assertEquals(KodoResult.Accepted, client.track("after_corrupt"))
 		val flush = client.flush()
 		assertEquals(1, flush.deliveredCount)
@@ -451,8 +456,8 @@ class KodoClientTest {
 			)
 			assertEquals(DropReason.OFFLINE, offline.reason)
 		}
-		assertNull(client.getUserId())
-		assertNull(client.getExternalId())
+		assertEquals("offline-user", client.getUserId())
+		assertEquals("offline-ext", client.getExternalId())
 		assertTrue(harness.transport.requests.isEmpty())
 
 		harness.networkMonitor.connected = true
@@ -472,8 +477,8 @@ class KodoClientTest {
 			client.identify(userId = "blocked-user", externalId = "blocked-ext"),
 		)
 		assertEquals(DropReason.CIRCUIT_OPEN, circuitOpen.reason)
-		assertEquals("user-500", client.getUserId())
-		assertNull(client.getExternalId())
+		assertEquals("blocked-user", client.getUserId())
+		assertEquals("blocked-ext", client.getExternalId())
 
 		harness.clock.advanceBy(30_000L)
 		harness.transport.setHandler { HttpResponse(204) }
@@ -493,6 +498,65 @@ class KodoClientTest {
 		assertEquals("user-42", body["userId"]!!.jsonPrimitive.content)
 		assertEquals("ext-99", body["externalId"]!!.jsonPrimitive.content)
 		assertEquals("false", body["ignoreNullValues"]!!.jsonPrimitive.content)
+		client.shutdown()
+	}
+
+	@Test
+	fun identifyPersistsUserIdAndExternalIdWhenOfflineCircuitOpenOrPropsInvalidForSubsequentTracks() = runTest {
+		val harness = TestHarness(networkMonitor = FakeNetworkMonitor(connected = false))
+		val client = KodoClient(
+			apiKey = "wk-1",
+			config = baseConfig.copy(maxConsecutiveFailures = 1, circuitBreakerCooldownMs = 30_000L),
+			bindings = harness.toBindings(),
+			parentScope = backgroundScope,
+		)
+
+		val offlineRes = assertIs<KodoResult.Dropped>(
+			client.identify(userId = "offline-uid", externalId = "offline-eid"),
+		)
+		assertEquals(DropReason.OFFLINE, offlineRes.reason)
+		assertEquals("offline-uid", client.getUserId())
+		assertEquals("offline-eid", client.getExternalId())
+		assertEquals(KodoResult.Accepted, client.track("after_offline_identify"))
+
+		harness.networkMonitor.connected = true
+		harness.transport.setHandler { HttpResponse(500, "err") }
+		assertEquals(DropReason.DELIVERY_FAILED, assertIs<KodoResult.Dropped>(client.identify(userId = "trip-uid")).reason)
+
+		val circuitRes = assertIs<KodoResult.Dropped>(
+			client.identify(userId = "circuit-uid", externalId = "circuit-eid"),
+		)
+		assertEquals(DropReason.CIRCUIT_OPEN, circuitRes.reason)
+		assertEquals("circuit-uid", client.getUserId())
+		assertEquals("circuit-eid", client.getExternalId())
+		assertEquals(KodoResult.Accepted, client.track("after_circuit_open_identify"))
+
+		val oversized = "x".repeat(IngestValidator.MAX_INGEST_PAYLOAD_SIZE)
+		val oversizedRes = assertIs<KodoResult.Dropped>(
+			client.identify(
+				userId = "oversized-uid",
+				externalId = "oversized-eid",
+				properties = mapOf("blob" to oversized),
+			),
+		)
+		assertEquals(DropReason.INVALID_PROPERTIES, oversizedRes.reason)
+		assertEquals("oversized-uid", client.getUserId())
+		assertEquals("oversized-eid", client.getExternalId())
+		assertEquals(KodoResult.Accepted, client.track("after_oversized_identify"))
+
+		harness.clock.advanceBy(30_000L)
+		harness.transport.setHandler { HttpResponse(204) }
+		val flush = client.flush()
+		assertEquals(3, flush.deliveredCount)
+
+		val events = KodoJson.parseToJsonElement(harness.transport.requests.last().body)
+			.jsonObject["events"]!!.jsonArray
+		assertEquals("offline-uid", events[0].jsonObject["userId"]!!.jsonPrimitive.content)
+		assertEquals("offline-eid", events[0].jsonObject["externalId"]!!.jsonPrimitive.content)
+		assertEquals("circuit-uid", events[1].jsonObject["userId"]!!.jsonPrimitive.content)
+		assertEquals("circuit-eid", events[1].jsonObject["externalId"]!!.jsonPrimitive.content)
+		assertEquals("oversized-uid", events[2].jsonObject["userId"]!!.jsonPrimitive.content)
+		assertEquals("oversized-eid", events[2].jsonObject["externalId"]!!.jsonPrimitive.content)
 		client.shutdown()
 	}
 
@@ -526,7 +590,8 @@ class KodoClientTest {
 	@Test
 	fun honorsDisableUserIdStorageAnonymousIdOverrideResetFlushesFirstAndNoOpsAfterShutdown() = runTest {
 		val storage = FakeStorage()
-		storage.putString(IdentityStore.KEY_USER_ID, "stale-persisted-user")
+		val scoped = ScopedKodoStorage(storage, storageScopePrefix("wk-1", baseConfig.resolvedEndpoint()))
+		scoped.putString(IdentityStore.KEY_USER_ID, "stale-persisted-user")
 		val harness = TestHarness(storage = storage)
 		val client = KodoClient(
 			apiKey = "wk-1",
@@ -539,12 +604,12 @@ class KodoClientTest {
 		)
 
 		assertNull(client.getUserId())
-		assertNull(storage.getString(IdentityStore.KEY_USER_ID))
+		assertNull(scoped.getString(IdentityStore.KEY_USER_ID))
 		assertEquals("custom-anon-override", client.getAnonymousId())
 
 		client.setUserId("in-memory-user")
 		assertEquals("in-memory-user", client.getUserId())
-		assertNull(storage.getString(IdentityStore.KEY_USER_ID))
+		assertNull(scoped.getString(IdentityStore.KEY_USER_ID))
 
 		val sessionBefore = client.getSessionId()
 		client.track("before_reset")
@@ -794,5 +859,122 @@ class KodoClientTest {
 
 		assertFalse(harness.transport.requests.isNotEmpty())
 		client.shutdown()
+	}
+
+	@Test
+	fun resetPreservesUndeliveredPreLogoutEventsWhenOfflineOrOnRetryableFlushFailure() = runTest {
+		val offlineHarness = TestHarness(networkMonitor = FakeNetworkMonitor(connected = false))
+		val offlineClient = KodoClient("wk-1", baseConfig, offlineHarness.toBindings(), backgroundScope)
+		val preAnonOffline = offlineClient.getAnonymousId()
+		offlineClient.setUserId("user-pre-logout")
+		offlineClient.setExternalId("ext-pre-logout")
+		offlineClient.track("before_offline_reset")
+
+		offlineClient.reset()
+		val postAnonOffline = offlineClient.getAnonymousId()
+		assertNotEquals(preAnonOffline, postAnonOffline)
+		assertNull(offlineClient.getUserId())
+		assertNull(offlineClient.getExternalId())
+		offlineClient.track("after_offline_reset")
+
+		offlineHarness.networkMonitor.connected = true
+		val offlineRecovered = offlineClient.flush()
+		assertEquals(2, offlineRecovered.deliveredCount)
+		assertEquals(0, offlineRecovered.remainingCount)
+
+		val offlineEvents = KodoJson.parseToJsonElement(offlineHarness.transport.requests.single().body)
+			.jsonObject["events"]!!.jsonArray
+		assertEquals("before_offline_reset", offlineEvents[0].jsonObject["name"]!!.jsonPrimitive.content)
+		assertEquals("user-pre-logout", offlineEvents[0].jsonObject["userId"]!!.jsonPrimitive.content)
+		assertEquals(preAnonOffline, offlineEvents[0].jsonObject["anonymousId"]!!.jsonPrimitive.content)
+		assertEquals("ext-pre-logout", offlineEvents[0].jsonObject["externalId"]!!.jsonPrimitive.content)
+
+		assertEquals("after_offline_reset", offlineEvents[1].jsonObject["name"]!!.jsonPrimitive.content)
+		assertEquals(JsonNull, offlineEvents[1].jsonObject["userId"])
+		assertEquals(postAnonOffline, offlineEvents[1].jsonObject["anonymousId"]!!.jsonPrimitive.content)
+		assertEquals(JsonNull, offlineEvents[1].jsonObject["externalId"])
+		offlineClient.shutdown()
+
+		val retryHarness = TestHarness()
+		var failFlush = true
+		retryHarness.transport.setHandler {
+			if (failFlush) HttpResponse(500, "temporary error") else HttpResponse(204)
+		}
+		val retryClient = KodoClient(
+			apiKey = "wk-1",
+			config = baseConfig.copy(maxConsecutiveFailures = 1, circuitBreakerCooldownMs = 60_000L),
+			bindings = retryHarness.toBindings(),
+			parentScope = backgroundScope,
+		)
+		val preAnonRetry = retryClient.getAnonymousId()
+		retryClient.setUserId("user-retry-logout")
+		retryClient.setExternalId("ext-retry-logout")
+		retryClient.track("before_retry_reset")
+
+		retryClient.reset()
+		val postAnonRetry = retryClient.getAnonymousId()
+		assertNotEquals(preAnonRetry, postAnonRetry)
+		assertNull(retryClient.getUserId())
+		assertNull(retryClient.getExternalId())
+		retryClient.track("after_retry_reset")
+
+		failFlush = false
+		val retryRecovered = retryClient.flush()
+		assertEquals(2, retryRecovered.deliveredCount)
+		assertEquals(0, retryRecovered.remainingCount)
+
+		val retryEvents = KodoJson.parseToJsonElement(retryHarness.transport.requests.last().body)
+			.jsonObject["events"]!!.jsonArray
+		assertEquals("before_retry_reset", retryEvents[0].jsonObject["name"]!!.jsonPrimitive.content)
+		assertEquals("user-retry-logout", retryEvents[0].jsonObject["userId"]!!.jsonPrimitive.content)
+		assertEquals(preAnonRetry, retryEvents[0].jsonObject["anonymousId"]!!.jsonPrimitive.content)
+		assertEquals("ext-retry-logout", retryEvents[0].jsonObject["externalId"]!!.jsonPrimitive.content)
+
+		assertEquals("after_retry_reset", retryEvents[1].jsonObject["name"]!!.jsonPrimitive.content)
+		assertEquals(JsonNull, retryEvents[1].jsonObject["userId"])
+		assertEquals(postAnonRetry, retryEvents[1].jsonObject["anonymousId"]!!.jsonPrimitive.content)
+		assertEquals(JsonNull, retryEvents[1].jsonObject["externalId"])
+		retryClient.shutdown()
+	}
+
+	@Test
+	fun flushAndShutdownDrainsQueueHandlesTimeoutValidationAndAlreadyShutDown() = runTest {
+		val harness = TestHarness()
+		val client = KodoClient("wk-1", baseConfig, harness.toBindings(), backgroundScope)
+		assertFailsWith<IllegalArgumentException> { client.flushAndShutdown(timeoutMs = 0L) }
+		assertFailsWith<IllegalArgumentException> { client.flushAndShutdown(timeoutMs = -50L) }
+
+		client.track("final_event")
+		val result = client.flushAndShutdown()
+		assertEquals(1, result.deliveredCount)
+		assertEquals(0, result.remainingCount)
+		assertNull(result.skippedReason)
+		assertTrue(harness.transport.closed)
+		assertTrue(harness.lifecycleMonitor.stopped)
+		assertTrue(harness.networkMonitor.stopped)
+		assertEquals(DropReason.SHUT_DOWN, assertIs<KodoResult.Dropped>(client.track("post_shutdown")).reason)
+
+		val requestsBeforeSecondCall = harness.transport.requests.size
+		val alreadyShutDown = client.flushAndShutdown()
+		assertEquals(FlushSkipReason.SHUT_DOWN, alreadyShutDown.skippedReason)
+		assertEquals(0, alreadyShutDown.deliveredCount)
+		assertEquals(requestsBeforeSecondCall, harness.transport.requests.size)
+
+		val slowHarness = TestHarness()
+		slowHarness.transport.setHandler {
+			delay(10_000L)
+			HttpResponse(204)
+		}
+		val slowClient = KodoClient("wk-slow", baseConfig, slowHarness.toBindings(), backgroundScope)
+		slowClient.track("slow_event")
+		val timedOut = slowClient.flushAndShutdown(timeoutMs = 200L)
+		assertEquals(FlushSkipReason.TIMEOUT, timedOut.skippedReason)
+		assertEquals(0, timedOut.deliveredCount)
+		assertEquals(1, timedOut.remainingCount)
+		assertTrue(timedOut.detail?.contains("200") == true)
+		assertTrue(slowHarness.transport.closed)
+		assertTrue(slowHarness.lifecycleMonitor.stopped)
+		assertTrue(slowHarness.networkMonitor.stopped)
+		assertEquals(DropReason.SHUT_DOWN, assertIs<KodoResult.Dropped>(slowClient.track("after_timeout")).reason)
 	}
 }

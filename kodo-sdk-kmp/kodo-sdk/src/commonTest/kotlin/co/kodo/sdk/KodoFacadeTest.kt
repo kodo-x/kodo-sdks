@@ -5,6 +5,7 @@ import kotlinx.coroutines.test.runTest
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNull
@@ -66,5 +67,38 @@ class KodoFacadeTest {
 		val flush = Kodo.flush()
 		assertEquals(1, flush.deliveredCount)
 		assertEquals(1, secondHarness.transport.requests.size)
+	}
+
+	@Test
+	fun flushAndShutdownHandlesUninitializedInitializedAndInvalidTimeout() = runTest {
+		Kodo.shutdown()
+		assertFailsWith<IllegalArgumentException> { Kodo.flushAndShutdown(timeoutMs = 0L) }
+		assertFailsWith<IllegalArgumentException> { Kodo.flushAndShutdown(timeoutMs = -1L) }
+
+		val uninitialized = Kodo.flushAndShutdown()
+		assertEquals(FlushSkipReason.NOT_INITIALIZED, uninitialized.skippedReason)
+		assertEquals(0, uninitialized.deliveredCount)
+
+		val harness = TestHarness()
+		val client = KodoClient(
+			apiKey = "wk-facade",
+			config = KodoConfig(autoCapture = emptySet(), flushIntervalMs = 0L),
+			bindings = harness.toBindings(),
+			parentScope = backgroundScope,
+		)
+		Kodo.initializeWithClient(client)
+		assertEquals(KodoResult.Accepted, Kodo.track("facade_event"))
+
+		val result = Kodo.flushAndShutdown()
+		assertEquals(1, result.deliveredCount)
+		assertEquals(0, result.remainingCount)
+		assertNull(result.skippedReason)
+		assertFalse(Kodo.isInitialized())
+		assertNull(Kodo.clientOrNull())
+		assertTrue(harness.transport.closed)
+		assertEquals(DropReason.SHUT_DOWN, assertIs<KodoResult.Dropped>(client.track("after_facade_shutdown")).reason)
+
+		val secondCall = Kodo.flushAndShutdown()
+		assertEquals(FlushSkipReason.NOT_INITIALIZED, secondCall.skippedReason)
 	}
 }
