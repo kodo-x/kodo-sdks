@@ -1,0 +1,33 @@
+
+[*.{kt,kts}]
+ktlint_code_style = ktlint_official
+ktlint_standard_no-wildcard-imports = disabled
+ktlint_standard_final-newline = enabled
+ktlint_standard_no-blank-line-in-list = disabled
+ktlint_class_signature_rule_force_multiline_when_parameter_count_greater_or_equal_than = 1
+ktlint_function_signature_rule_force_multiline_when_parameter_count_greater_or_equal_than = 3
+ktlint_function_signature_body_expression_wrapping = multiline
+ktlint_chain_method_rule_force_multiline_when_chain_operator_count_greater_or_equal_than = 3
+ktlint_standard_annotation = enabled
+ktlint_standard_function-literal = disabled
+ktlint_standard_function-signature = enabled
+ktlint_standard_if-else-bracing = enabled
+ktlint_standard_import-ordering = enabled
+ktlint_standard_no-consecutive-comments = enabled
+ktlint_standard_no-empty-first-line-in-class-body = disabled
+ktlint_standard_no-single-line-block-comment = disabled
+ktlint_standard_modifier-order = enabled
+ktlint_standard_multiline-if-else = enabled
+ktlint_standard_multiline-loop = enabled
+ktlint_standard_no-blank-line-before-rbrace = disabled
+ktlint_standard_no-blank-lines-in-chained-method-calls = enabled
+ktlint_standard_no-consecutive-blank-lines = enabled
+ktlint_standard_no-empty-class-body = enabled
+ktlint_standard_no-empty-first-line-in-method-block = enabled
+ktlint_standard_blank-line-before-declaration = enabled
+ktlint_standard_function-expression-body = disabled
+ktlint_standard_multiline-expression-wrapping = disabled
+ij_kotlin_allow_trailing_comma_on_call_site = true
+max_line_length = 150
+indent_style = tab
+indent_size = 4
