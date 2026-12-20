@@ -124,6 +124,7 @@ val client = KodoClient.create(
 | `defaultTrackingProperties` | `emptyMap()` | Properties merged under every event. Per-event properties win on key collisions. |
 | `disableUserIdStorage` | `false` | Keeps `userId` in memory only and clears any previously stored `userId`. |
 | `anonymousIdOverride` | `null` | Overrides the generated anonymous identifier. Must be a valid non-reserved ASCII identifier. |
+| `storageNamespace` | `null` | Optional stable storage namespace (up to 128 characters, no control characters). By default storage is isolated per `(apiKey, endpoint)`; set a stable `storageNamespace` to retain `anonymousId`, `userId`, `externalId`, and queued events across API-key rotations or endpoint changes. |
 | `blockEmulatorTracking` | `false` | Drops `track` and `identify` calls on emulators or simulators when set to `true`. |
 | `maxConsecutiveFailures` | `5` | Retryable failures required before opening the circuit breaker. |
 | `circuitBreakerCooldownMs` | `60_000L` | Cooldown window in milliseconds while the circuit breaker stays open. |
@@ -144,7 +145,7 @@ Per-call `TrackOptions` and `IdentifyOptions` also accept `enrichDeviceData: Boo
 - `trackAppBackground(properties)` records `app_background` with `sessionDuration` (in seconds) when session tracking is enabled.
 - `enqueueTrack(...)`, `enqueueIdentify(...)`, `enqueueScreenView(...)`, `enqueueTrackAppOpen(...)`, `enqueueTrackAppBackground(...)`, and `enqueueFlush()` launch non-suspending calls and return `Unit`.
 - `flush()` drains queued events in FIFO order and returns `FlushResult(deliveredCount, droppedCount, remainingCount, skippedReason, detail)` where `skippedReason` is a `FlushSkipReason?`.
-- `flushAndShutdown(timeoutMs)` flushes queued events up to `timeoutMs` (default `5_000L` ms) and then shuts down the client, returning `FlushResult` (`FlushSkipReason.TIMEOUT` if the flush times out). Prefer `flushAndShutdown()` in JVM and coroutine callers; synchronous `shutdown()` cancels work without flushing and drops unpersisted in-memory events on JVM.
+- `flushAndShutdown(timeoutMs)` waits for pending `enqueue*` operations and flushes queued events up to `timeoutMs` (default `5_000L` ms) before shutting down the client, returning `FlushResult` (`FlushSkipReason.TIMEOUT` if draining or flushing times out). Prefer `flushAndShutdown()` in JVM and coroutine callers; synchronous `shutdown()` cancels work without flushing and drops unpersisted in-memory events on JVM.
 - `reset()` attempts to flush pending events, clears `userId` and `externalId`, and rotates `anonymousId` and `sessionId`. Any undelivered pre-logout events stay queued with their original identity for delivery on the next successful flush.
 - `updateDefaultTrackingProperties(properties)` replaces the entire map of default tracking properties for subsequent events.
 - `setUserId`, `getUserId`, `setExternalId`, `getExternalId`, `getAnonymousId`, `getSessionId`, `getDeviceData()` (`Map<String, Any?>`), `isEmulator`, and `shutdown()` manage client state and lifecycle.

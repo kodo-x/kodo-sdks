@@ -4,12 +4,15 @@ import co.kodo.sdk.internal.HttpUrlConnectionTransport
 import co.kodo.sdk.internal.KodoJson
 import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.net.InetSocketAddress
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
@@ -245,6 +248,43 @@ class JvmHttpTransportIntegrationTest {
 			assertTrue(captured.none { it.path == "/redirect-sink" })
 			assertEquals(2, captured.size)
 		} finally {
+			client.shutdown()
+		}
+	}
+
+	@Test
+	fun flushAndShutdownAbortsStalledJvmHttpRequestPromptlyOnTimeout() = runBlocking {
+		val releaseServer = CountDownLatch(1)
+		nextResponse.set {
+			releaseServer.await(15, TimeUnit.SECONDS)
+			ScriptedHttpResponse(204)
+		}
+
+		val client = KodoClient.create(
+			apiKey = "wk-stalled-http",
+			platformContext = KodoPlatformContext(),
+			config = KodoConfig(
+				endpoint = baseUrl,
+				flushBatchSize = 10,
+				flushIntervalMs = 0L,
+				autoCapture = emptySet(),
+			),
+		)
+
+		try {
+			assertEquals(KodoResult.Accepted, client.track("stalled_event"))
+			val startedNs = System.nanoTime()
+			val result = client.flushAndShutdown(timeoutMs = 250L)
+			val elapsedMs = (System.nanoTime() - startedNs) / 1_000_000L
+
+			assertEquals(FlushSkipReason.TIMEOUT, result.skippedReason)
+			assertEquals(1, result.remainingCount)
+			assertTrue(
+				elapsedMs < 2_000L,
+				"Expected flushAndShutdown to abort stalled HTTP request promptly (< 2000ms), took ${elapsedMs}ms",
+			)
+		} finally {
+			releaseServer.countDown()
 			client.shutdown()
 		}
 	}

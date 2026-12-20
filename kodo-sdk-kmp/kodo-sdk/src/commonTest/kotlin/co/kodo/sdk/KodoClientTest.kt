@@ -977,4 +977,82 @@ class KodoClientTest {
 		assertTrue(slowHarness.networkMonitor.stopped)
 		assertEquals(DropReason.SHUT_DOWN, assertIs<KodoResult.Dropped>(slowClient.track("after_timeout")).reason)
 	}
+
+	@Test
+	fun flushAndShutdownDrainsPendingEnqueuesWithoutManualAdvanceEvenWithPeriodicFlushEnabled() = runTest {
+		val harness = TestHarness()
+		val client = KodoClient(
+			apiKey = "wk-enq-drain",
+			config = baseConfig,
+			bindings = harness.toBindings(),
+			parentScope = backgroundScope,
+		)
+
+		client.enqueueIdentify(userId = "u1")
+		client.enqueueTrack("evt1")
+		val result = client.flushAndShutdown()
+
+		assertEquals(1, result.deliveredCount)
+		assertEquals(0, result.remainingCount)
+		assertNull(result.skippedReason)
+		assertTrue(harness.transport.closed)
+
+		val profileRequest = harness.transport.requests.single { "/profile" in it.url }
+		assertEquals("u1", KodoJson.parseToJsonElement(profileRequest.body).jsonObject["userId"]!!.jsonPrimitive.content)
+
+		val batchRequest = harness.transport.requests.single { "/event/ingest/batch" in it.url }
+		val deliveredEvent = KodoJson.parseToJsonElement(batchRequest.body)
+			.jsonObject["events"]!!.jsonArray.single().jsonObject
+		assertEquals("evt1", deliveredEvent["name"]!!.jsonPrimitive.content)
+		assertEquals("u1", deliveredEvent["userId"]!!.jsonPrimitive.content)
+
+		val requestsBeforePostShutdownEnqueue = harness.transport.requests.size
+		client.enqueueTrack("ignored_after_shutdown")
+		runCurrent()
+		assertEquals(requestsBeforePostShutdownEnqueue, harness.transport.requests.size)
+
+		val periodicHarness = TestHarness()
+		val periodicClient = KodoClient(
+			apiKey = "wk-enq-periodic",
+			config = baseConfig.copy(flushIntervalMs = 30_000L),
+			bindings = periodicHarness.toBindings(),
+			parentScope = backgroundScope,
+		)
+		periodicClient.enqueueIdentify(userId = "u-periodic")
+		periodicClient.enqueueTrack("evt_periodic")
+		val periodicResult = periodicClient.flushAndShutdown(timeoutMs = 1_000L)
+
+		assertEquals(1, periodicResult.deliveredCount)
+		assertEquals(0, periodicResult.remainingCount)
+		assertNull(periodicResult.skippedReason)
+		assertTrue(periodicHarness.transport.closed)
+
+		val periodicBatch = periodicHarness.transport.requests.single { "/event/ingest/batch" in it.url }
+		val periodicEvent = KodoJson.parseToJsonElement(periodicBatch.body)
+			.jsonObject["events"]!!.jsonArray.single().jsonObject
+		assertEquals("evt_periodic", periodicEvent["name"]!!.jsonPrimitive.content)
+		assertEquals("u-periodic", periodicEvent["userId"]!!.jsonPrimitive.content)
+
+		val slowIdentifyHarness = TestHarness()
+		slowIdentifyHarness.transport.setHandler {
+			delay(10_000L)
+			HttpResponse(204)
+		}
+		val slowIdentifyClient = KodoClient(
+			apiKey = "wk-enq-timeout",
+			config = baseConfig.copy(flushIntervalMs = 30_000L),
+			bindings = slowIdentifyHarness.toBindings(),
+			parentScope = backgroundScope,
+		)
+		slowIdentifyClient.enqueueIdentify(userId = "slow-user")
+		val timedOut = slowIdentifyClient.flushAndShutdown(timeoutMs = 200L)
+
+		assertEquals(FlushSkipReason.TIMEOUT, timedOut.skippedReason)
+		assertEquals(0, timedOut.deliveredCount)
+		assertTrue(timedOut.detail?.contains("200") == true)
+		assertTrue(slowIdentifyHarness.transport.closed)
+		assertTrue(slowIdentifyHarness.lifecycleMonitor.stopped)
+		assertTrue(slowIdentifyHarness.networkMonitor.stopped)
+		assertEquals(DropReason.SHUT_DOWN, assertIs<KodoResult.Dropped>(slowIdentifyClient.track("after_slow_enq")).reason)
+	}
 }

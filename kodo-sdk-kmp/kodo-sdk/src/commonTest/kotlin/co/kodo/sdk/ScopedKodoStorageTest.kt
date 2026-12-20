@@ -11,8 +11,10 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class ScopedKodoStorageTest {
@@ -189,5 +191,144 @@ class ScopedKodoStorageTest {
 			storageScopePrefix("wk-reload", config.resolvedEndpoint()),
 		)
 		client2.shutdown()
+	}
+
+	@Test
+	fun stableStorageNamespacePreservesIdentityAndQueueAcrossApiKeyRotationAndEndpointChange() = runTest {
+		val sharedStorage = FakeStorage()
+		val harness1 = TestHarness(storage = sharedStorage, networkMonitor = FakeNetworkMonitor(connected = false))
+		val client1 = KodoClient(
+			apiKey = "wk-old-key",
+			config = baseConfig.copy(
+				region = KodoRegion.AU,
+				storageNamespace = "  prod-mobile  ",
+			),
+			bindings = harness1.toBindings(),
+			parentScope = backgroundScope,
+		)
+		val originalAnon = client1.getAnonymousId()
+		client1.setUserId("rotated-user")
+		client1.setExternalId("rotated-ext")
+		client1.track("pre_rotation_event")
+		client1.shutdown()
+
+		val harness2 = TestHarness(storage = sharedStorage, networkMonitor = FakeNetworkMonitor(connected = true))
+		val client2 = KodoClient(
+			apiKey = "wk-new-rotated-key",
+			config = baseConfig.copy(
+				region = KodoRegion.US,
+				endpoint = "https://rotated.example.com",
+				storageNamespace = "prod-mobile",
+			),
+			bindings = harness2.toBindings(),
+			parentScope = backgroundScope,
+		)
+		assertEquals(originalAnon, client2.getAnonymousId())
+		assertEquals("rotated-user", client2.getUserId())
+		assertEquals("rotated-ext", client2.getExternalId())
+
+		val flush = client2.flush()
+		assertEquals(1, flush.deliveredCount)
+		assertEquals(0, flush.remainingCount)
+		val req = harness2.transport.requests.single()
+		assertTrue(req.url.startsWith("https://rotated.example.com/event/ingest/batch"))
+		assertEquals("Bearer wk-new-rotated-key", req.headers["Authorization"])
+		val event = KodoJson.parseToJsonElement(req.body).jsonObject["events"]!!.jsonArray.single().jsonObject
+		assertEquals("pre_rotation_event", event["name"]!!.jsonPrimitive.content)
+		assertEquals(originalAnon, event["anonymousId"]!!.jsonPrimitive.content)
+		assertEquals("rotated-user", event["userId"]!!.jsonPrimitive.content)
+		assertEquals("rotated-ext", event["externalId"]!!.jsonPrimitive.content)
+		client2.shutdown()
+	}
+
+	@Test
+	fun differentStorageNamespacesStayIsolatedEvenWithSameApiKeyAndEndpoint() = runTest {
+		val sharedStorage = FakeStorage()
+		val uuidGen = FakeUuidGenerator()
+		val harnessA = TestHarness(
+			storage = sharedStorage,
+			uuidGenerator = uuidGen,
+			networkMonitor = FakeNetworkMonitor(connected = false),
+		)
+		val clientA = KodoClient(
+			apiKey = "wk-same-key",
+			config = baseConfig.copy(storageNamespace = "namespace-a"),
+			bindings = harnessA.toBindings(),
+			parentScope = backgroundScope,
+		)
+		val anonA = clientA.getAnonymousId()
+		clientA.setUserId("user-ns-a")
+		clientA.setExternalId("ext-ns-a")
+		clientA.track("event_ns_a")
+
+		val harnessB = TestHarness(
+			storage = sharedStorage,
+			uuidGenerator = uuidGen,
+			networkMonitor = FakeNetworkMonitor(connected = false),
+		)
+		val clientB = KodoClient(
+			apiKey = "wk-same-key",
+			config = baseConfig.copy(storageNamespace = "namespace-b"),
+			bindings = harnessB.toBindings(),
+			parentScope = backgroundScope,
+		)
+		assertNotEquals(anonA, clientB.getAnonymousId())
+		assertNull(clientB.getUserId())
+		assertNull(clientB.getExternalId())
+		clientB.setUserId("user-ns-b")
+		clientB.track("event_ns_b")
+
+		harnessA.networkMonitor.connected = true
+		harnessB.networkMonitor.connected = true
+		assertEquals(1, clientA.flush().deliveredCount)
+		assertEquals(1, clientB.flush().deliveredCount)
+
+		val eventA = KodoJson.parseToJsonElement(harnessA.transport.requests.single().body)
+			.jsonObject["events"]!!.jsonArray.single().jsonObject
+		val eventB = KodoJson.parseToJsonElement(harnessB.transport.requests.single().body)
+			.jsonObject["events"]!!.jsonArray.single().jsonObject
+		assertEquals("event_ns_a", eventA["name"]!!.jsonPrimitive.content)
+		assertEquals("user-ns-a", eventA["userId"]!!.jsonPrimitive.content)
+		assertEquals("event_ns_b", eventB["name"]!!.jsonPrimitive.content)
+		assertEquals("user-ns-b", eventB["userId"]!!.jsonPrimitive.content)
+
+		clientA.shutdown()
+		clientB.shutdown()
+	}
+
+	@Test
+	fun explicitStorageNamespacePrefixCannotCollideWithDefaultPrefix() {
+		val defaultPrefix = storageScopePrefix("wk-1", "https://integration.api.kodo.co")
+		val matchingPayloadNamespace = storageScopePrefix(
+			normalizedApiKey = "wk-1",
+			resolvedEndpoint = "https://integration.api.kodo.co",
+			storageNamespace = "wk-1\u0000https://integration.api.kodo.co",
+		)
+		assertTrue(matchingPayloadNamespace.startsWith("ns_"))
+		assertNotEquals(defaultPrefix, matchingPayloadNamespace)
+		assertEquals(
+			storageScopePrefix("wk-a", "https://a.example.com", "shared-ns"),
+			storageScopePrefix("wk-b", "https://b.example.com", "  shared-ns  "),
+		)
+	}
+
+	@Test
+	fun validatesStorageNamespaceRejectingBlankControlCharactersAndExcessiveLength() {
+		for (badNamespace in listOf(
+			"",
+			"   ",
+			"\t",
+			"ns\nline",
+			"ns\r\nline",
+			"ns\u0000null",
+			"a".repeat(KodoConfig.MAX_STORAGE_NAMESPACE_LENGTH + 1),
+		)) {
+			assertFailsWith<IllegalArgumentException> {
+				KodoConfig(storageNamespace = badNamespace)
+			}
+		}
+
+		val maxLenNamespace = "a".repeat(KodoConfig.MAX_STORAGE_NAMESPACE_LENGTH)
+		assertEquals(maxLenNamespace, KodoConfig(storageNamespace = maxLenNamespace).storageNamespace)
 	}
 }

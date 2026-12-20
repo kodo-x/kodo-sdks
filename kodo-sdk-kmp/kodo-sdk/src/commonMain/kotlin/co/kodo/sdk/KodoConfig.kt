@@ -33,6 +33,7 @@ data class KodoConfig(
 	val defaultTrackingProperties: Map<String, Any?> = emptyMap(),
 	val disableUserIdStorage: Boolean = false,
 	val anonymousIdOverride: String? = null,
+	val storageNamespace: String? = null,
 	val blockEmulatorTracking: Boolean = false,
 	val maxConsecutiveFailures: Int = DEFAULT_MAX_CONSECUTIVE_FAILURES,
 	val circuitBreakerCooldownMs: Long = DEFAULT_CIRCUIT_BREAKER_COOLDOWN_MS,
@@ -74,6 +75,18 @@ data class KodoConfig(
 				}
 			}
 		}
+		if (storageNamespace != null) {
+			require(!IngestValidator.containsControlCharacters(storageNamespace)) {
+				"storageNamespace must not contain control characters"
+			}
+			val trimmed = storageNamespace.trim()
+			require(trimmed.isNotEmpty()) {
+				"storageNamespace must not be blank"
+			}
+			require(trimmed.length <= MAX_STORAGE_NAMESPACE_LENGTH) {
+				"storageNamespace must be <= $MAX_STORAGE_NAMESPACE_LENGTH characters"
+			}
+		}
 	}
 
 	internal fun effectiveLocationEnrichment(): Boolean = locationEnrichment ?: autoEnrich
@@ -106,6 +119,7 @@ data class KodoConfig(
 		const val DEFAULT_SESSION_TIMEOUT_MS = 300_000L
 		const val DEFAULT_MAX_CONSECUTIVE_FAILURES = 5
 		const val DEFAULT_CIRCUIT_BREAKER_COOLDOWN_MS = 60_000L
+		const val MAX_STORAGE_NAMESPACE_LENGTH = 128
 
 		const val ROUTE_EVENT_INGEST_BATCH = "event/ingest/batch"
 		const val ROUTE_PROFILE = "profile"

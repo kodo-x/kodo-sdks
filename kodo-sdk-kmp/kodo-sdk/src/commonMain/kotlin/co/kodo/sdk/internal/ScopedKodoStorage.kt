@@ -21,7 +21,14 @@ internal class ScopedKodoStorage(
 internal fun storageScopePrefix(
 	normalizedApiKey: String,
 	resolvedEndpoint: String,
-): String = "${sha256Hex("$normalizedApiKey\u0000$resolvedEndpoint").take(16)}."
+	storageNamespace: String? = null,
+): String {
+	val normalizedNamespace = storageNamespace?.trim()?.takeIf { it.isNotEmpty() }
+	if (normalizedNamespace != null) {
+		return "ns_${sha256Hex(normalizedNamespace).take(16)}."
+	}
+	return "${sha256Hex("$normalizedApiKey\u0000$resolvedEndpoint").take(16)}."
+}
 
 internal fun sha256Hex(input: String): String {
 	val bytes = input.encodeToByteArray()

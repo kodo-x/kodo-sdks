@@ -55,12 +55,15 @@ class KodoClient internal constructor(
 	private val stateMutex = Mutex()
 	private val flushMutex = Mutex()
 	private val sessionLock = KodoLock()
+	private val enqueueLock = KodoLock()
 
 	private val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
 		logger.log(KodoLogLevel.ERROR, "Uncaught exception in Kodo SDK coroutine", throwable)
 	}
 	private val clientJob = SupervisorJob(parentScope.coroutineContext[Job])
 	private val clientScope = CoroutineScope(parentScope.coroutineContext + clientJob + exceptionHandler)
+	private val enqueueJob = SupervisorJob(clientJob)
+	private val enqueueScope = CoroutineScope(parentScope.coroutineContext + enqueueJob + exceptionHandler)
 
 	private val emulatorFlag: Boolean
 
@@ -70,6 +73,9 @@ class KodoClient internal constructor(
 
 	@Volatile
 	private var sessionState: SessionState
+
+	@Volatile
+	private var isDraining: Boolean = false
 
 	@Volatile
 	private var isShutDown: Boolean = false
@@ -85,7 +91,7 @@ class KodoClient internal constructor(
 
 		val scopedStorage = ScopedKodoStorage(
 			delegate = bindings.storage,
-			scopePrefix = storageScopePrefix(normalizedApiKey, config.resolvedEndpoint()),
+			scopePrefix = storageScopePrefix(normalizedApiKey, config.resolvedEndpoint(), config.storageNamespace),
 		)
 		identityStore = IdentityStore(
 			storage = scopedStorage,
@@ -142,7 +148,7 @@ class KodoClient internal constructor(
 			KodoResult.Accepted
 		}
 
-		if (enqueueResult is KodoResult.Accepted && shouldTriggerFlush && !isShutDown) {
+		if (enqueueResult is KodoResult.Accepted && shouldTriggerFlush && !isShutDown && !isDraining) {
 			clientScope.launch { flush() }
 		}
 		return enqueueResult
@@ -199,7 +205,7 @@ class KodoClient internal constructor(
 			results.map { it ?: KodoResult.Dropped(DropReason.INVALID_PROPERTIES, "Unknown error") }
 		}
 
-		if (shouldTriggerFlush && !isShutDown) {
+		if (shouldTriggerFlush && !isShutDown && !isDraining) {
 			clientScope.launch { flush() }
 		}
 		return finalResults
@@ -380,7 +386,7 @@ class KodoClient internal constructor(
 			KodoResult.Accepted
 		}
 
-		if (enqueueResult is KodoResult.Accepted && shouldTriggerFlush && !isShutDown) {
+		if (enqueueResult is KodoResult.Accepted && shouldTriggerFlush && !isShutDown && !isDraining) {
 			clientScope.launch { flush() }
 		}
 		return enqueueResult
@@ -443,13 +449,13 @@ class KodoClient internal constructor(
 		properties: Map<String, Any?> = emptyMap(),
 		options: TrackOptions = TrackOptions(),
 	) {
-		clientScope.launch {
+		launchEnqueue {
 			track(event = event, properties = properties, options = options)
 		}
 	}
 
 	fun enqueueTrack(request: TrackEvent) {
-		clientScope.launch {
+		launchEnqueue {
 			track(request)
 		}
 	}
@@ -460,13 +466,13 @@ class KodoClient internal constructor(
 		externalId: String? = null,
 		options: IdentifyOptions = IdentifyOptions(),
 	) {
-		clientScope.launch {
+		launchEnqueue {
 			identify(userId = userId, properties = properties, externalId = externalId, options = options)
 		}
 	}
 
 	fun enqueueIdentify(request: IdentifyRequest) {
-		clientScope.launch {
+		launchEnqueue {
 			identify(request)
 		}
 	}
@@ -475,7 +481,7 @@ class KodoClient internal constructor(
 		screenName: String,
 		properties: Map<String, Any?> = emptyMap(),
 	) {
-		clientScope.launch {
+		launchEnqueue {
 			trackScreenView(screenName = screenName, properties = properties)
 		}
 	}
@@ -484,18 +490,19 @@ class KodoClient internal constructor(
 		deepLink: String? = null,
 		properties: Map<String, Any?> = emptyMap(),
 	) {
-		clientScope.launch {
+		launchEnqueue {
 			trackAppOpen(deepLink = deepLink, properties = properties)
 		}
 	}
 
 	fun enqueueTrackAppBackground(properties: Map<String, Any?> = emptyMap()) {
-		clientScope.launch {
+		launchEnqueue {
 			trackAppBackground(properties = properties)
 		}
 	}
 
 	fun enqueueFlush() {
+		if (isShutDown || isDraining) return
 		clientScope.launch {
 			flush()
 		}
@@ -563,10 +570,20 @@ class KodoClient internal constructor(
 			val remaining = stateMutex.withLock { eventQueue.size }
 			return FlushResult(0, 0, remaining, skippedReason = FlushSkipReason.SHUT_DOWN)
 		}
+		enqueueLock.withLock {
+			isDraining = true
+			enqueueJob.complete()
+		}
 		return try {
 			withTimeoutOrNull(timeoutMs) {
-				flush()
+				enqueueJob.join()
+				flushMutex.withLock {
+					val result = flushLocked()
+					shutdown()
+					result
+				}
 			} ?: run {
+				shutdown()
 				val remaining = stateMutex.withLock { eventQueue.size }
 				FlushResult(
 					deliveredCount = 0,
@@ -582,12 +599,23 @@ class KodoClient internal constructor(
 	}
 
 	fun shutdown() {
+		enqueueLock.withLock {
+			isDraining = true
+			enqueueJob.complete()
+		}
 		if (isShutDown) return
 		isShutDown = true
 		bindings.lifecycleMonitor.stop()
 		bindings.networkMonitor.stop()
 		clientJob.cancel()
 		bindings.transport.close()
+	}
+
+	private fun launchEnqueue(block: suspend () -> Unit) {
+		enqueueLock.withLock {
+			if (isDraining || isShutDown) return
+			enqueueScope.launch { block() }
+		}
 	}
 
 	private suspend fun flushLocked(): FlushResult {
@@ -812,12 +840,12 @@ class KodoClient internal constructor(
 	private fun wireLifecycleAndScheduling() {
 		bindings.lifecycleMonitor.start(
 			onForeground = {
-				if (!isShutDown && AutoCaptureEvent.APP_OPENS in config.autoCapture) {
-					clientScope.launch { trackAppOpen() }
+				if (!isShutDown && !isDraining && AutoCaptureEvent.APP_OPENS in config.autoCapture) {
+					launchEnqueue { trackAppOpen() }
 				}
 			},
 			onBackground = { onComplete ->
-				if (isShutDown) {
+				if (isShutDown || isDraining) {
 					onComplete()
 				} else {
 					clientScope.launch {
@@ -836,7 +864,7 @@ class KodoClient internal constructor(
 
 		bindings.networkMonitor.start(
 			onConnected = {
-				if (!isShutDown) {
+				if (!isShutDown && !isDraining) {
 					clientScope.launch { flush() }
 				}
 			},
@@ -852,7 +880,7 @@ class KodoClient internal constructor(
 		}
 
 		if (AutoCaptureEvent.APP_OPENS in config.autoCapture) {
-			clientScope.launch { trackAppOpen() }
+			launchEnqueue { trackAppOpen() }
 		}
 	}
 
