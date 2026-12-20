@@ -10,9 +10,9 @@ on:
         description: "Automatically release to Maven Central after validation (false uploads staging deployment only)"
         type: boolean
         required: false
-        default: true
+        default: false
       publish_github_release:
-        description: "Create or update GitHub Release with KodoSDK.xcframework.zip"
+        description: "Create or update GitHub Release with KodoSDK.xcframework.zip (only applies when automatic_release is true)"
         type: boolean
         required: false
         default: true
@@ -43,6 +43,7 @@ jobs:
       - name: Validate secrets and SDK version
         id: validate
         env:
+          EVENT_NAME: ${{ github.event_name }}
           MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
           MAVEN_CENTRAL_PASSWORD: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
           SIGNING_IN_MEMORY_KEY: ${{ secrets.SIGNING_IN_MEMORY_KEY }}
@@ -50,6 +51,13 @@ jobs:
           GITHUB_REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            if [[ "${GITHUB_REF}" != "refs/heads/main" && "${GITHUB_REF}" != refs/tags/kodo-sdk-v* ]]; then
+              echo "Manual release dispatch is only allowed from refs/heads/main or refs/tags/kodo-sdk-v* (got: ${GITHUB_REF})" >&2
+              exit 1
+            fi
+          fi
 
           if [[ -z "${MAVEN_CENTRAL_USERNAME}" ]]; then
             echo "Missing required secret: MAVEN_CENTRAL_USERNAME" >&2
@@ -126,7 +134,7 @@ jobs:
             --no-daemon
 
       - name: Package and attach XCFramework to GitHub Release
-        if: ${{ github.event_name == 'push' || inputs.publish_github_release == true }}
+        if: ${{ github.event_name == 'push' || (inputs.automatic_release == true && inputs.publish_github_release == true) }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ steps.validate.outputs.version }}

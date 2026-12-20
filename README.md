@@ -66,7 +66,7 @@ To publish a new version of `co.kodo:kodo-sdk`:
 2. Merge the version bump to `main` and push a tag named `kodo-sdk-v<version>`, such as `kodo-sdk-v0.1.0`.
 3. GitHub Actions runs `.github/workflows/kodo-sdk-kmp-release.yml` to verify all targets, publish all Kotlin Multiplatform artifacts to Maven Central, and attach `KodoSDK-<version>.xcframework.zip` and its `.sha256` checksum to the GitHub Release.
 
-To upload a staging deployment without releasing it automatically, run the **Kodo SDK (KMP) Release** workflow via `workflow_dispatch` with `automatic_release` set to `false`.
+To upload a staging deployment without releasing it automatically, run the **Kodo SDK (KMP) Release** workflow via `workflow_dispatch` from `main` or a `kodo-sdk-v*` tag (`automatic_release` defaults to `false`, and staging runs do not create or update a GitHub Release). To perform a full manual release via `workflow_dispatch`, set `automatic_release` to `true`.
 
 ## License
 

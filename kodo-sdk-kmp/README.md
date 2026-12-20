@@ -204,6 +204,6 @@ Releases are published through `.github/workflows/kodo-sdk-kmp-release.yml` usin
 
 1. Update `VERSION_NAME` in `gradle.properties` and `SDK_VERSION` in `kodo-sdk/src/commonMain/kotlin/co/kodo/sdk/internal/PlatformPorts.kt` to the same version.
 2. Push a tag matching `kodo-sdk-v<version>`, such as `kodo-sdk-v0.1.0`. The release workflow verifies that `VERSION_NAME`, `SDK_VERSION`, and the tag match before running multiplatform tests, publishing all targets to Maven Central, and attaching `KodoSDK-<version>.xcframework.zip` and its `.sha256` checksum to the GitHub Release.
-3. For a manual staging upload without automatic release, run the **Kodo SDK (KMP) Release** workflow via `workflow_dispatch` with `automatic_release` set to `false`.
+3. For a manual staging upload without automatic release, run the **Kodo SDK (KMP) Release** workflow via `workflow_dispatch` from `main` or a `kodo-sdk-v*` tag. `automatic_release` defaults to `false`, and staging runs skip publishing a GitHub Release. Set `automatic_release` to `true` (along with `publish_github_release`) for a full manual release.
 
 Configure these GitHub Actions secrets once before releasing: `MAVEN_CENTRAL_USERNAME`, `MAVEN_CENTRAL_PASSWORD`, `SIGNING_IN_MEMORY_KEY`, and optionally `SIGNING_IN_MEMORY_KEY_ID` and `SIGNING_IN_MEMORY_KEY_PASSWORD`.
