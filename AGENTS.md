@@ -31,3 +31,18 @@ Dependencies are installed with `npm install` at the repo root (see `README.md`)
   configuration. Example: instantiate `Kodo` from `packages/analytics-node`, set up a `nock`
   interceptor for `https://integration.api.kodo.co`, then call `track()` / `identify()` and assert
   on the captured request body + auth header.
+
+## Kotlin Multiplatform SDK (`kodo-sdk-kmp/`)
+
+The npm workspaces stay under `packages/*`. The Kotlin Multiplatform SDK (`co.kodo:kodo-sdk`) lives in `kodo-sdk-kmp/` as a standalone Gradle project requiring JDK 25 and following `kodo-sdk-kmp/.editorconfig` (tabs, 150-character line length).
+
+Run Gradle commands from `kodo-sdk-kmp/`:
+
+- JVM tests and Apple klib compilation:
+  `./gradlew :kodo-sdk:jvmTest :kodo-sdk:compileKotlinMacosArm64 :kodo-sdk:compileTestKotlinMacosArm64 :kodo-sdk:compileKotlinIosArm64 :kodo-sdk:compileKotlinIosSimulatorArm64 :kodo-sdk:compileKotlinIosX64 :kodo-sdk:compileTestKotlinIosSimulatorArm64 --no-daemon`
+- JVM and Android checks (requires an Android SDK):
+  `./gradlew -Pkodo.enableAndroid=true :kodo-sdk:check --no-daemon`
+- Apple native tests and XCFramework (macOS with Xcode):
+  `./gradlew -Pkodo.enableAndroid=false :kodo-sdk:macosArm64Test :kodo-sdk:iosSimulatorArm64Test :kodo-sdk:assembleKodoSDKXCFramework --no-daemon`
+- Local Maven publish (signing is skipped unless signing properties or `-Pkodo.requireSigning=true` are provided):
+  `./gradlew :kodo-sdk:publishToMavenLocal --no-daemon`

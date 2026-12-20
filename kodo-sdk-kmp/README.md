@@ -168,7 +168,7 @@ V1 covers event tracking and profile identification on `Kodo` and `KodoClient`. 
 
 ## Local build and publishing
 
-Run verification from `sdks/kodo-sdk-kmp/`:
+Run verification from `kodo-sdk-kmp/`:
 
 ```bash
 ./gradlew :kodo-sdk:jvmTest \
@@ -191,8 +191,18 @@ On macOS with Xcode installed, run the Apple native tests and build the XCFramew
 	--no-daemon
 ```
 
-Pass `-Pkodo.enableAndroid=true` (or set `ANDROID_HOME` / `ANDROID_SDK_ROOT`) to enable the Android KMP library target. Publish artifacts to your local Maven repository with:
+Pass `-Pkodo.enableAndroid=true` (or set `ANDROID_HOME` / `ANDROID_SDK_ROOT`) to enable the Android KMP library target. Publish artifacts to your local Maven repository without GPG signing:
 
 ```bash
 ./gradlew :kodo-sdk:publishToMavenLocal --no-daemon
 ```
+
+## Publishing to Maven Central
+
+Releases are published through `.github/workflows/kodo-sdk-kmp-release.yml` using `com.vanniktech.maven.publish.base`.
+
+1. Update `VERSION_NAME` in `gradle.properties` and `SDK_VERSION` in `kodo-sdk/src/commonMain/kotlin/co/kodo/sdk/internal/PlatformPorts.kt` to the same version.
+2. Push a tag matching `kodo-sdk-v<version>`, such as `kodo-sdk-v0.1.0`. The release workflow verifies that `VERSION_NAME`, `SDK_VERSION`, and the tag match before running multiplatform tests, publishing all targets to Maven Central, and attaching `KodoSDK-<version>.xcframework.zip` and its `.sha256` checksum to the GitHub Release.
+3. For a manual staging upload without automatic release, run the **Kodo SDK (KMP) Release** workflow via `workflow_dispatch` with `automatic_release` set to `false`.
+
+Configure these GitHub Actions secrets once before releasing: `MAVEN_CENTRAL_USERNAME`, `MAVEN_CENTRAL_PASSWORD`, `SIGNING_IN_MEMORY_KEY`, and optionally `SIGNING_IN_MEMORY_KEY_ID` and `SIGNING_IN_MEMORY_KEY_PASSWORD`.

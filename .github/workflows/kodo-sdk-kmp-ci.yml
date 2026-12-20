@@ -1,0 +1,64 @@
+name: Kodo SDK (KMP) CI
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "kodo-sdk-kmp/**"
+      - ".github/workflows/kodo-sdk-kmp-ci.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "kodo-sdk-kmp/**"
+      - ".github/workflows/kodo-sdk-kmp-ci.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  jvm-and-android:
+    name: JVM and Android
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: kodo-sdk-kmp
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Run JVM and Android checks
+        run: ./gradlew -Pkodo.enableAndroid=true :kodo-sdk:check --no-daemon
+
+  apple:
+    name: Apple targets and XCFramework
+    runs-on: macos-15
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: kodo-sdk-kmp
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Run Apple tests and assemble XCFramework
+        run: |
+          ./gradlew -Pkodo.enableAndroid=false \
+            :kodo-sdk:macosArm64Test \
+            :kodo-sdk:iosSimulatorArm64Test \
+            :kodo-sdk:compileKotlinIosArm64 \
+            :kodo-sdk:compileKotlinIosX64 \
+            :kodo-sdk:assembleKodoSDKXCFramework \
+            --no-daemon
