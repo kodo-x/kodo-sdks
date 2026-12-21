@@ -1,0 +1,170 @@
+name: Kodo SDK (KMP) Release
+
+on:
+  push:
+    tags:
+      - "kodo-sdk-v*"
+  workflow_dispatch:
+    inputs:
+      automatic_release:
+        description: "Automatically release to Maven Central after validation (false uploads staging deployment only)"
+        type: boolean
+        required: false
+        default: false
+      publish_github_release:
+        description: "Create or update GitHub Release with KodoSDK.xcframework.zip (only applies when automatic_release is true)"
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Verify and publish Kodo SDK (KMP)
+    runs-on: macos-15
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: kodo-sdk-kmp
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Validate secrets and SDK version
+        id: validate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+          MAVEN_CENTRAL_PASSWORD: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
+          SIGNING_IN_MEMORY_KEY: ${{ secrets.SIGNING_IN_MEMORY_KEY }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            if [[ "${GITHUB_REF}" != "refs/heads/main" && "${GITHUB_REF}" != refs/tags/kodo-sdk-v* ]]; then
+              echo "Manual release dispatch is only allowed from refs/heads/main or refs/tags/kodo-sdk-v* (got: ${GITHUB_REF})" >&2
+              exit 1
+            fi
+          fi
+
+          if [[ -z "${MAVEN_CENTRAL_USERNAME}" ]]; then
+            echo "Missing required secret: MAVEN_CENTRAL_USERNAME" >&2
+            exit 1
+          fi
+          if [[ -z "${MAVEN_CENTRAL_PASSWORD}" ]]; then
+            echo "Missing required secret: MAVEN_CENTRAL_PASSWORD" >&2
+            exit 1
+          fi
+          if [[ -z "${SIGNING_IN_MEMORY_KEY}" ]]; then
+            echo "Missing required secret: SIGNING_IN_MEMORY_KEY" >&2
+            exit 1
+          fi
+
+          VERSION_NAME="$(sed -n 's/^VERSION_NAME=//p' gradle.properties | tr -d '[:space:]')"
+          if [[ -z "${VERSION_NAME}" ]]; then
+            echo "Could not read VERSION_NAME from gradle.properties" >&2
+            exit 1
+          fi
+
+          SDK_VERSION="$(sed -n 's/^internal const val SDK_VERSION = "\([^"]*\)"/\1/p' kodo-sdk/src/commonMain/kotlin/co/kodo/sdk/internal/PlatformPorts.kt | tr -d '[:space:]')"
+          if [[ -z "${SDK_VERSION}" ]]; then
+            echo "Could not read SDK_VERSION from PlatformPorts.kt" >&2
+            exit 1
+          fi
+
+          if [[ "${VERSION_NAME}" != "${SDK_VERSION}" ]]; then
+            echo "Version mismatch: gradle.properties VERSION_NAME=${VERSION_NAME} != PlatformPorts.kt SDK_VERSION=${SDK_VERSION}" >&2
+            exit 1
+          fi
+
+          if [[ "${GITHUB_REF}" == refs/tags/kodo-sdk-v* ]]; then
+            EXPECTED_TAG="kodo-sdk-v${VERSION_NAME}"
+            if [[ "${GITHUB_REF_NAME}" != "${EXPECTED_TAG}" ]]; then
+              echo "Tag mismatch: tag=${GITHUB_REF_NAME} != expected=${EXPECTED_TAG}" >&2
+              exit 1
+            fi
+          fi
+
+          echo "version=${VERSION_NAME}" >> "${GITHUB_OUTPUT}"
+
+      - name: Run full multiplatform verification
+        run: |
+          ./gradlew -Pkodo.enableAndroid=true \
+            :kodo-sdk:check \
+            :kodo-sdk:macosArm64Test \
+            :kodo-sdk:iosSimulatorArm64Test \
+            :kodo-sdk:compileKotlinIosArm64 \
+            :kodo-sdk:compileKotlinIosX64 \
+            :kodo-sdk:assembleKodoSDKXCFramework \
+            --no-daemon
+
+      - name: Publish to Maven Central
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          AUTOMATIC_RELEASE: ${{ inputs.automatic_release }}
+          ORG_GRADLE_PROJECT_mavenCentralUsername: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+          ORG_GRADLE_PROJECT_mavenCentralPassword: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
+          ORG_GRADLE_PROJECT_signingInMemoryKey: ${{ secrets.SIGNING_IN_MEMORY_KEY }}
+          ORG_GRADLE_PROJECT_signingInMemoryKeyId: ${{ secrets.SIGNING_IN_MEMORY_KEY_ID }}
+          ORG_GRADLE_PROJECT_signingInMemoryKeyPassword: ${{ secrets.SIGNING_IN_MEMORY_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          if [[ "${EVENT_NAME}" == "push" || "${AUTOMATIC_RELEASE}" == "true" ]]; then
+            PUBLISH_TASK="publishAndReleaseToMavenCentral"
+          else
+            PUBLISH_TASK="publishToMavenCentral"
+          fi
+
+          ./gradlew -Pkodo.enableAndroid=true -Pkodo.requireSigning=true \
+            ":kodo-sdk:${PUBLISH_TASK}" \
+            --no-configuration-cache \
+            --no-daemon
+
+      - name: Package and attach XCFramework to GitHub Release
+        if: ${{ github.event_name == 'push' || (inputs.automatic_release == true && inputs.publish_github_release == true) }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.validate.outputs.version }}
+          TAG: kodo-sdk-v${{ steps.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          XCFRAMEWORK_DIR="kodo-sdk/build/XCFrameworks/release/KodoSDK.xcframework"
+          OUT_DIR="kodo-sdk/build/release-assets"
+          ARCHIVE="${OUT_DIR}/KodoSDK-${VERSION}.xcframework.zip"
+          CHECKSUM="${ARCHIVE}.sha256"
+
+          if [[ ! -d "${XCFRAMEWORK_DIR}" ]]; then
+            echo "Expected XCFramework directory not found: ${XCFRAMEWORK_DIR}" >&2
+            exit 1
+          fi
+
+          rm -rf "${OUT_DIR}"
+          mkdir -p "${OUT_DIR}"
+          ditto -c -k --sequesterRsrc --keepParent "${XCFRAMEWORK_DIR}" "${ARCHIVE}"
+          (
+            cd "${OUT_DIR}"
+            shasum -a 256 "KodoSDK-${VERSION}.xcframework.zip" > "KodoSDK-${VERSION}.xcframework.zip.sha256"
+          )
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${ARCHIVE}" "${CHECKSUM}" --clobber
+          else
+            gh release create "${TAG}" "${ARCHIVE}" "${CHECKSUM}" \
+              --target "${GITHUB_SHA}" \
+              --title "Kodo SDK (KMP) v${VERSION}" \
+              --generate-notes
+          fi
